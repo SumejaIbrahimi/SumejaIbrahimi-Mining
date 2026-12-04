@@ -3,7 +3,7 @@
 import math
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -28,7 +28,9 @@ class WholeRouteTimingTests(unittest.TestCase):
         self.totals = (0.2, 0.2, 0.5)
         # Controlled burns leave low fuel on landing and refill to the tank cap.
         self.burns = [6000, 3500, 3000, 6000]
-        self.seed, _ = timing.replay(self.engine, self.initial, self.ids, *self.schedule, self.burns)
+        self.seed, self.landing = timing.replay(
+            self.engine, self.initial, self.ids, *self.schedule, self.burns,
+        )
 
     def test_fractional_validation_preserves_sequence_and_checks_every_material(self):
         self.engine.calculate_transfer_dv.side_effect = self.burns * 2
@@ -78,14 +80,83 @@ class WholeRouteTimingTests(unittest.TestCase):
             constraints["fun"](x)
             constraints["jac"](x)  # Requires a fifth call and must hit the allowance.
 
-        schedule, reason, _ = timing.optimize(np, minimize, self.engine, self.seed, self.totals,
-                                             1000, budget, 4)
+        with patch("builtins.print") as output:
+            problem, reason, counts = timing.optimize(
+                np, minimize, self.engine, self.seed, self.totals, 1000, budget, 4,
+                label="B", baseline_day=138, seed_landing=self.landing,
+            )
         self.assertIn("allowance exhausted", reason)
         self.assertEqual(costs.call_count, budget.solves)
         self.assertEqual(budget.solves, 4)
-        self.assertEqual(schedule[0][-1], 122.75)
-        self.assertEqual(timing.BASELINE_CALLS + 3 * timing.REPLAY_AND_VALIDATE
-                         + timing.SEARCH_B + timing.SEARCH_C, timing.TOTAL_CALLS)
+        self.assertEqual(problem.best[0][-1], 122.75)
+        self.assertEqual(counts, dict(iterations=0, jacobians=0, constraints=1,
+                                     lambert_calls=4, cache_hits=1, improvements=1))
+        self.assertEqual(len(output.call_args_list), 6)
+        for percent, call in zip(timing.CHECKPOINTS, output.call_args_list, strict=True):
+            self.assertIn(f"{percent}% checkpoint", call.args[0])
+            self.assertIn("best exact-feasible finish 137.75000000", call.args[0])
+
+    def test_budget_option_and_allocations_reserve_diagnostics_and_validation(self):
+        self.assertEqual(timing.parse_args([]).solves, 5000)
+        total = timing.parse_args(["--solves", "50000"]).solves
+        self.assertEqual(total, 50000)
+        for limit in (5000, total):
+            b, c = timing.search_allowances(limit)
+            self.assertEqual(timing.BASELINE_CALLS + 3 * timing.REPLAY_AND_VALIDATE
+                             + 2 * timing.LEGS + b + c, limit)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            timing.parse_args(["--solves", str(timing.RESERVED_CALLS)])
+
+    def test_completed_evaluation_and_major_iteration_counters(self):
+        costs = Mock(side_effect=lambda source, target, departure, arrival: self.burns[target - 1])
+        budget = timing.Budget(costs, math.inf)
+        self.engine.calculate_transfer_dv = budget
+
+        def minimize(objective, x0, *, constraints, callback, **kwargs):
+            constraints["fun"](x0)
+            constraints["jac"](x0)
+            callback(x0)
+            return SimpleNamespace(x=x0, success=False, status=9, message="Iteration limit reached")
+
+        with patch("builtins.print"):
+            _, reason, counts = timing.optimize(
+                np, minimize, self.engine, self.seed, self.totals, 1000, budget, 20,
+                label="B", baseline_day=138, seed_landing=self.landing,
+            )
+        self.assertIn("iteration limit", reason)
+        self.assertEqual(counts, dict(iterations=1, jacobians=1, constraints=2,
+                                     lambert_calls=11, cache_hits=8, improvements=0))
+
+    def test_rejected_diagnosis_stops_at_first_fuel_failure_and_reserves_validation(self):
+        problem = timing.TimingProblem(np, self.engine, self.seed, self.totals, 0)
+        self.engine.calculate_transfer_dv.side_effect = [6000, 4001, *self.burns[2:]]
+        x = problem.x0.copy()
+        x[:4] -= 0.25
+        problem.margins(x)
+        self.assertEqual(problem.rejected_finish, 137.75)
+        self.assertEqual(problem.finish, 138)
+
+        costs = Mock(side_effect=[6000, 4001])
+        budget = timing.Budget(costs, math.inf)
+        budget.solves = 50000 - timing.REPLAY_AND_VALIDATE - 2
+        self.engine.calculate_transfer_dv = budget
+        message = timing.diagnose_rejected(problem, budget, 50000)
+        self.assertIn("asteroid 2", message)
+        self.assertIn("landing fuel shortfall 1.000000000", message)
+        self.assertEqual(costs.call_count, 2)
+        self.assertEqual(budget.solves, 50000 - timing.REPLAY_AND_VALIDATE)
+        with self.assertRaises(timing.SearchLimit):
+            budget()
+
+    def test_rejected_diagnosis_reports_material_shortfall_after_feasible_legs(self):
+        self.engine.calculate_transfer_dv.side_effect = self.burns
+        problem = timing.TimingProblem(np, self.engine, self.seed, self.totals, 0)
+        problem.rejected = (self.schedule[0], [6, 30, 6, 14.75])
+        budget = timing.Budget(self.engine.calculate_transfer_dv, math.inf)
+        self.engine.calculate_transfer_dv = budget
+        message = timing.diagnose_rejected(problem, budget, 50000)
+        self.assertIn("material shortfall: nickel", message)
+        self.assertEqual(budget.solves, len(self.ids))
 
 
 if __name__ == "__main__":
