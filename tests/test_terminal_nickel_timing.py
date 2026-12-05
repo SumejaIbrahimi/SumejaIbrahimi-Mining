@@ -1,5 +1,6 @@
 """Check the timing comparison with real route transitions and stubbed transfers."""
 
+from collections import Counter
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -71,6 +72,34 @@ class TerminalNickelTimingTests(unittest.TestCase):
             )
         engine.validate_route.assert_called_once_with(winner, require_full_route=True)
         self.assertEqual(score, 8.9)
+
+    def test_pair_search_uses_fractional_prefix_and_preserves_gold(self):
+        beam = load_route_helpers()
+        prefix = beam.BeamState(0, 1710.25, 300, (9.006, 8.4, 8.2), frozenset({0}),
+                                (beam.RouteStop(0, 1700.25, 10),))
+        incumbent = SimpleNamespace(
+            route=prefix.route + (beam.RouteStop(1, 1750.25, 12), beam.RouteStop(2, 1790.25, 21)),
+            collected_materials=(9.006, 8.8, 8.9),
+        )
+        transfer = Mock(side_effect=lambda source, target, departure, arrival:
+                        301 if arrival < 1745 else 100)
+        engine = SimpleNamespace(
+            udp=SimpleNamespace(asteroid_masses=[1, 0.4, 0.7, 0.7, 0.9],
+                                asteroid_materials_types=[3, 1, 2, 1, 2]),
+            calculate_transfer_dv=transfer, apply_candidate=beam.apply_candidate,
+        )
+        counts, tested = Counter(), {1: set(), 2: set()}
+        with patch.object(experiment, "shortlist", side_effect=lambda *args, kind, **kw: [kind + 2]):
+            states = list(experiment.pair_trials(engine, prefix, incumbent, counts, tested))
+        winner = max(states, key=lambda state: min(state.collected_materials))
+        self.assertGreater(min(winner.collected_materials), 9)
+        self.assertEqual(winner.collected_materials[0], 9.006)
+        self.assertEqual(winner.route[:-2], prefix.route)
+        self.assertEqual([stop.asteroid_id for stop in winner.route[-2:]], [3, 4])
+        self.assertLessEqual(winner.current_day, 1827)
+        self.assertEqual(tested, {1: {3}, 2: {4}})
+        transfer.assert_any_call(0, 3, 1710.25, 1750.25)
+        self.assertGreater(counts["fuel rejections"], 0)
 
 
 if __name__ == "__main__":

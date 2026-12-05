@@ -4,10 +4,12 @@ import argparse
 from functools import lru_cache
 import json
 import math
+from pathlib import Path
 from time import perf_counter
 from unittest.mock import patch
 
 from experiments.terminal_nickel_timing import MISSION_END, PROTECTED_SCORE, SOURCE
+from experiments.early_gold_experiment import export_result
 from optimization.four_stop_suffix_search import (
     MAX_SOLVES, Budget, SearchLimit, TANK, candidate, check_result,
 )
@@ -31,7 +33,11 @@ def parse_args(argv):
                         help=f"total Lambert call allowance (default: {TOTAL_CALLS})")
     parser.add_argument("--repair", action="store_true",
                         help="allow up to 1000 additional Lambert calls for feasibility repair")
+    parser.add_argument("--export-prefix", type=Path,
+                        help="create PREFIX-B.json and PREFIX-C.json for verified repairs")
     args = parser.parse_args(argv)
+    if args.export_prefix is not None and not args.repair:
+        parser.error("--export-prefix requires --repair")
     maximum = MAX_SOLVES - (REPAIR_CALLS if args.repair else 0)
     if not RESERVED_CALLS + 2 <= args.solves <= maximum:
         parser.error(f"--solves must be between {RESERVED_CALLS + 2} and {maximum}")
@@ -385,11 +391,14 @@ def repair_rejections(engine, baseline, anchor, ids, totals, rejected, budget):
                perf_counter() - phase_started, budget.solves - phase_before)
         return result
 
+    verified = {}
     if rejected.get("B") is not None:
         result = verify("B repair (unchanged schedule, terminal floor removed)",
                         rejected["B"], started, before)
-        if result is not None and result[0][-1].current_day < anchor[0][-1].current_day:
-            anchor = result
+        if result is not None:
+            verified["B"] = result
+            if result[0][-1].current_day < anchor[0][-1].current_day:
+                anchor = result
     else:
         print("B repair skipped: no rejected schedule")
 
@@ -398,7 +407,9 @@ def repair_rejections(engine, baseline, anchor, ids, totals, rejected, budget):
         budget.solve_limit = phase_before + REPAIR_CALLS - 2 * REPLAY_AND_VALIDATE
         schedule, method = find_c_repair(engine, initial, ids, rejected["C"], totals, anchor)
         if schedule is not None:
-            verify(f"C repair ({method})", schedule, phase_started, phase_before)
+            result = verify(f"C repair ({method})", schedule, phase_started, phase_before)
+            if result is not None:
+                verified["C"] = result
         else:
             print(f"C repair failed: no feasible schedule improved the verified anchor | "
                   f"Lambert calls {budget.solves - phase_before} | runtime {perf_counter() - phase_started:.3f} s")
@@ -406,6 +417,7 @@ def repair_rejections(engine, baseline, anchor, ids, totals, rejected, budget):
         print("C repair skipped: no rejected schedule")
     print(f"Repair total Lambert calls {budget.solves - before}/{REPAIR_CALLS} | "
           f"runtime {perf_counter() - started:.3f} s")
+    return verified
 
 
 def main(argv=None):
@@ -428,6 +440,7 @@ def main(argv=None):
     print(f"Lambert budget {total}: baseline {BASELINE_CALLS}, A validation {REPLAY_AND_VALIDATE}, "
           f"B search {search_b}, C search {search_c}, B/C diagnostics {2 * LEGS}, "
           f"B/C validation {2 * REPLAY_AND_VALIDATE}")
+    repairs = {}
     with patch.object(engine.pk, "lambert_problem", budget):
         reconstructed = engine.load_and_replay_baseline(SOURCE)
         initial = reconstructed[0]
@@ -476,9 +489,15 @@ def main(argv=None):
             print(f"{label} validation Lambert calls {budget.solves - validation_start}")
             report(label, verified, baseline, engine, perf_counter() - phase_start, budget.solves - before)
         if args.repair:
-            repair_rejections(engine, baseline, seed, ids, totals, rejected_schedules, budget)
+            repairs = repair_rejections(engine, baseline, seed, ids, totals, rejected_schedules, budget)
             total += REPAIR_CALLS
     print(f"Total Lambert calls {budget.solves}/{total} | runtime {perf_counter() - started:.3f} s")
+    if args.export_prefix is not None:
+        for label, (states, _, score) in repairs.items():
+            output = Path(f"{args.export_prefix}-{label}.json")
+            export_result(states[-1], score, output=output, algorithm=f"Verified continuous repair {label}")
+            print(f"Saved {output}")
+    return repairs
 
 
 if __name__ == "__main__":

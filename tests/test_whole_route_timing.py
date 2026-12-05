@@ -207,7 +207,10 @@ class WholeRouteTimingTests(unittest.TestCase):
         with (patch.object(timing, "validate", side_effect=validate) as verify,
               patch.object(timing, "find_c_repair", side_effect=search),
               patch("builtins.print")):
-            timing.repair_rejections(self.engine, baseline, baseline, self.ids, self.totals, rejected, budget)
+            repairs = timing.repair_rejections(
+                self.engine, baseline, baseline, self.ids, self.totals, rejected, budget,
+            )
+        self.assertEqual(repairs, {"B": baseline, "C": baseline})
         self.assertEqual(verify.call_count, 2)
         self.assertEqual(budget.solves, 51000)
 
