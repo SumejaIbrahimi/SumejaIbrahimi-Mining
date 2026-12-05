@@ -1,0 +1,9 @@
+name: esa-mining
+channels:
+  - conda-forge
+dependencies:
+  - python=3.10.22
+  - numpy=2.2.6
+  - pykep=2.6.4
+  - scipy=1.15.2
+  - matplotlib=3.10.0
