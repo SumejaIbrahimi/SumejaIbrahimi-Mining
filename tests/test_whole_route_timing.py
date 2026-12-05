@@ -158,6 +158,59 @@ class WholeRouteTimingTests(unittest.TestCase):
         self.assertIn("material shortfall: nickel", message)
         self.assertEqual(budget.solves, len(self.ids))
 
+    def test_optional_repair_leaves_base_budget_and_default_unchanged(self):
+        self.assertFalse(timing.parse_args([]).repair)
+        args = timing.parse_args(["--solves", "50000", "--repair"])
+        self.assertTrue(args.repair)
+        self.assertEqual(sum(timing.search_allowances(args.solves)) + timing.RESERVED_CALLS, 50000)
+
+    def test_final_arrival_repair_refines_and_keeps_mining_and_prefix_fixed(self):
+        anchor = self.seed, self.landing, 0.2
+        arrivals = [*self.schedule[0][:-1], 122.5]
+        stays = self.schedule[1]
+        self.engine.calculate_transfer_dv.side_effect = (
+            lambda source, target, departure, arrival:
+            (9001 if arrival < 122.54 else 6000) if target == 4 else self.burns[target - 1]
+        )
+        schedule, method = timing.find_c_repair(
+            self.engine, self.initial, self.ids, (arrivals, stays), self.totals, anchor,
+        )
+        self.assertEqual(method, "final arrival refinement")
+        self.assertEqual(schedule[0][:-1], arrivals[:-1])
+        self.assertEqual(schedule[1], stays)
+        self.assertGreaterEqual(schedule[0][-1], 122.54)
+        self.assertLess(schedule[0][-1], 122.541)
+        calls = self.engine.calculate_transfer_dv.call_args_list
+        self.assertEqual(sum(call.args[1] != 4 for call in calls), 3)
+        result = timing.validate(self.engine, self.initial, self.ids, schedule, self.totals, 0)
+        self.engine.validate_route.assert_called_once_with(result[0][-1], require_full_route=True)
+
+    def test_repair_budget_reserves_two_validations_and_b_uses_original_schedule(self):
+        baseline = self.seed, self.landing, 0.2
+        budget = timing.Budget(Mock(), math.inf)
+        budget.solves = 50000
+        rejected = {"B": self.schedule, "C": self.schedule}
+
+        def validate(engine, initial, ids, schedule, totals, floor):
+            self.assertIs(schedule, self.schedule)
+            self.assertEqual(floor, 0)
+            for _ in range(timing.REPLAY_AND_VALIDATE):
+                budget()
+            return baseline
+
+        def search(*args):
+            with self.assertRaises(timing.SearchLimit):
+                for _ in range(timing.REPAIR_CALLS):
+                    budget()
+            return self.schedule, "final arrival"
+
+        with (patch.object(timing, "validate", side_effect=validate) as verify,
+              patch.object(timing, "find_c_repair", side_effect=search),
+              patch("builtins.print")):
+            timing.repair_rejections(self.engine, baseline, baseline, self.ids, self.totals, rejected, budget)
+        self.assertEqual(verify.call_count, 2)
+        self.assertEqual(budget.solves, 51000)
+
 
 if __name__ == "__main__":
     unittest.main()

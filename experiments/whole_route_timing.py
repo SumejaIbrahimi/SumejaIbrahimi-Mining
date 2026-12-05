@@ -19,6 +19,8 @@ REPLAY_AND_VALIDATE = 3 * LEGS
 BASELINE_CALLS = 4 * LEGS
 RESERVED_CALLS = BASELINE_CALLS + 3 * REPLAY_AND_VALIDATE + 2 * LEGS
 CHECKPOINTS = (10, 25, 50, 75, 90, 100)
+REPAIR_CALLS = 1000
+REPAIR_OFFSETS = (-0.5, -0.25, -0.05, -0.01, 0, 0.01, 0.05, 0.25, 0.5)
 MATERIAL_TOL = 1e-10  # Roundoff allowance in catalog mass units.
 FD_STEP = 1e-3  # Days.
 
@@ -27,9 +29,12 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--solves", type=int, default=TOTAL_CALLS,
                         help=f"total Lambert call allowance (default: {TOTAL_CALLS})")
+    parser.add_argument("--repair", action="store_true",
+                        help="allow up to 1000 additional Lambert calls for feasibility repair")
     args = parser.parse_args(argv)
-    if not RESERVED_CALLS + 2 <= args.solves <= MAX_SOLVES:
-        parser.error(f"--solves must be between {RESERVED_CALLS + 2} and {MAX_SOLVES}")
+    maximum = MAX_SOLVES - (REPAIR_CALLS if args.repair else 0)
+    if not RESERVED_CALLS + 2 <= args.solves <= maximum:
+        parser.error(f"--solves must be between {RESERVED_CALLS + 2} and {maximum}")
     return args
 
 
@@ -57,17 +62,20 @@ def preserves(state, totals, floor):
                     for actual, target in zip(state.collected_materials, totals, strict=True)))
 
 
-def validate(engine, initial, ids, schedule, totals, floor):
+def replay_schedule(engine, initial, ids, schedule, transfer):
     arrivals, stays = schedule
+    departures = [initial.current_day, *(a + m for a, m in zip(arrivals[:-1], stays[:-1]))]
     burns = [
-        engine.calculate_transfer_dv(source, target, departure, arrival)
+        transfer(source, target, departure, arrival)
         for source, target, departure, arrival in zip(
-            (initial.current_id, *ids[:-1]), ids,
-            [initial.current_day, *(a + m for a, m in zip(arrivals[:-1], stays[:-1]))],
-            arrivals, strict=True,
+            (initial.current_id, *ids[:-1]), ids, departures, arrivals, strict=True,
         )
     ]
-    result = replay(engine, initial, ids, arrivals, stays, burns)
+    return replay(engine, initial, ids, arrivals, stays, burns)
+
+
+def validate(engine, initial, ids, schedule, totals, floor):
+    result = replay_schedule(engine, initial, ids, schedule, engine.calculate_transfer_dv)
     if result is None or not preserves(result[0][-1], totals, floor):
         raise ValueError("Fresh replay violated route, material or fuel constraints.")
     score = engine.validate_route(result[0][-1], require_full_route=True)
@@ -287,8 +295,122 @@ def report(label, result, baseline, engine, elapsed, calls):
                   f"departure fuel {after.remaining_dv - before.remaining_dv:+.6f} m/s")
 
 
+def find_c_repair(engine, initial, ids, schedule, totals, anchor):
+    """Screen schedules using exact transfers, reusing burns at unchanged epochs."""
+    transfer = lru_cache(maxsize=REPAIR_CALLS)(engine.calculate_transfer_dv)
+    best, method, finish = None, None, anchor[0][-1].current_day
+
+    def screen(targets, arrivals, stays):
+        departure = initial.current_day
+        for arrival, stay in zip(arrivals, stays, strict=True):
+            if not (arrival - departure >= 0.1 and 1 <= stay <= 60
+                    and arrival + stay <= MISSION_END):
+                return None
+            departure = arrival + stay
+        try:
+            return replay_schedule(engine, initial, targets, (arrivals, stays), transfer)
+        except SearchLimit:
+            raise
+        except (ValueError, RuntimeError):
+            return None
+
+    def probe(arrivals, stays, label):
+        nonlocal best, method, finish
+        trial = screen(ids, arrivals, stays)
+        if trial is None or not preserves(trial[0][-1], totals, 0):
+            return False
+        if trial[0][-1].current_day < finish:
+            best, method, finish = (list(arrivals), list(stays)), label, trial[0][-1].current_day
+        return True
+
+    arrivals, stays = map(list, schedule)
+    try:
+        dates = [arrivals[-1] + offset for offset in REPAIR_OFFSETS]
+        feasible = [probe([*arrivals[:-1], day], stays, "final arrival") for day in dates]
+        if any(feasible):
+            first = feasible.index(True)
+            if first:
+                lo, hi = dates[first - 1:first + 1]
+                for _ in range(6):
+                    mid = (lo + hi) / 2
+                    if probe([*arrivals[:-1], mid], stays, "final arrival refinement"):
+                        hi = mid
+                    else:
+                        lo = mid
+        if best is None and 6459 in ids:
+            i = ids.index(6459)
+            prefix = screen(ids[:i + 1], arrivals[:i + 1], stays[:i + 1])
+            if prefix is not None:
+                mass = engine.udp.asteroid_masses[6459]
+                extracted = min(mass, stays[i] / 30)
+                deposit_left = mass - extracted
+                headroom = TANK - prefix[0][-1].remaining_dv
+                print(f"C repair refuel 6459 | deposit left {deposit_left:.9f} | "
+                      f"tank headroom {headroom:.6f} m/s")
+                extra = 30 * min(deposit_left, headroom / TANK)
+                adjustments = [-0.5, -0.25, -0.05, -0.01]
+                if extra > 0:
+                    adjustments.extend(sorted({min(extra, step) for step in (0.01, 0.05, 0.25, 0.5)}))
+                for delta in adjustments:
+                    trial_stays = stays.copy()
+                    trial_stays[i] += delta
+                    for day in dates:
+                        probe([*arrivals[:-1], day], trial_stays, "refuel stay and final arrival")
+        if best is None:
+            anchor_arrivals, anchor_stays = schedule_of(anchor[0])
+            for weight in (0.99, 0.975, 0.95, 0.9, 0.8, 0.65, 0.5, 0.25):
+                probe([a + weight * (b - a) for a, b in zip(anchor_arrivals, arrivals, strict=True)],
+                      [a + weight * (b - a) for a, b in zip(anchor_stays, stays, strict=True)],
+                      f"interpolation ({weight:g} toward rejected C)")
+    except SearchLimit:
+        print("C repair search reached its Lambert allowance")
+    return best, method
+
+
+def repair_rejections(engine, baseline, anchor, ids, totals, rejected, budget):
+    started, before = perf_counter(), budget.solves
+    initial = baseline[0][0]
+    print(f"Repair budget {REPAIR_CALLS}: B validation {REPLAY_AND_VALIDATE}, "
+          f"C screening {REPAIR_CALLS - 2 * REPLAY_AND_VALIDATE}, C validation {REPLAY_AND_VALIDATE}")
+
+    def verify(method, schedule, phase_started, phase_before):
+        budget.solve_limit = budget.solves + REPLAY_AND_VALIDATE
+        try:
+            result = validate(engine, initial, ids, schedule, totals, 0)
+        except (ValueError, RuntimeError) as error:
+            print(f"{method} failed: {error} | Lambert calls {budget.solves - phase_before} | "
+                  f"runtime {perf_counter() - phase_started:.3f} s")
+            return None
+        report(f"{method} succeeded", result, baseline, engine,
+               perf_counter() - phase_started, budget.solves - phase_before)
+        return result
+
+    if rejected.get("B") is not None:
+        result = verify("B repair (unchanged schedule, terminal floor removed)",
+                        rejected["B"], started, before)
+        if result is not None and result[0][-1].current_day < anchor[0][-1].current_day:
+            anchor = result
+    else:
+        print("B repair skipped: no rejected schedule")
+
+    if rejected.get("C") is not None:
+        phase_started, phase_before = perf_counter(), budget.solves
+        budget.solve_limit = phase_before + REPAIR_CALLS - 2 * REPLAY_AND_VALIDATE
+        schedule, method = find_c_repair(engine, initial, ids, rejected["C"], totals, anchor)
+        if schedule is not None:
+            verify(f"C repair ({method})", schedule, phase_started, phase_before)
+        else:
+            print(f"C repair failed: no feasible schedule improved the verified anchor | "
+                  f"Lambert calls {budget.solves - phase_before} | runtime {perf_counter() - phase_started:.3f} s")
+    else:
+        print("C repair skipped: no rejected schedule")
+    print(f"Repair total Lambert calls {budget.solves - before}/{REPAIR_CALLS} | "
+          f"runtime {perf_counter() - started:.3f} s")
+
+
 def main(argv=None):
-    total = parse_args(argv).solves
+    args = parse_args(argv)
+    total = args.solves
     search_b, search_c = search_allowances(total)
     started = perf_counter()
     import numpy as np
@@ -321,12 +443,15 @@ def main(argv=None):
         report("A fixed transfers", control, baseline, engine, perf_counter() - phase_start,
                budget.solves - before)
         seed = control
+        rejected_schedules = {}
         for label, terminal_floor, allowance in (("B", floor, search_b), ("C", 0, search_c)):
             phase_start, before = perf_counter(), budget.solves
             problem, reason, counts = optimize(
                 np, minimize, engine, seed[0], totals, terminal_floor, budget, allowance,
                 label=label, baseline_day=baseline[0][-1].current_day, seed_landing=seed[1],
             )
+            if args.repair:
+                rejected_schedules[label] = problem.rejected
             print(f"{label} solver: {reason} | last completed evaluation violations {problem.last_violation}")
             print(f"{label} search | major iterations {counts['iterations']} | "
                   f"completed Jacobians {counts['jacobians']} | constraint evaluations {counts['constraints']} | "
@@ -350,6 +475,9 @@ def main(argv=None):
             seed = verified
             print(f"{label} validation Lambert calls {budget.solves - validation_start}")
             report(label, verified, baseline, engine, perf_counter() - phase_start, budget.solves - before)
+        if args.repair:
+            repair_rejections(engine, baseline, seed, ids, totals, rejected_schedules, budget)
+            total += REPAIR_CALLS
     print(f"Total Lambert calls {budget.solves}/{total} | runtime {perf_counter() - started:.3f} s")
 
 
